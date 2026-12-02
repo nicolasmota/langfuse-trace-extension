@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { LangfuseClient, type LangfuseTrace } from '../langfuse-client.js';
+import { LangfuseClient } from '../langfuse-client.js';
+import type { ObservationV2Row } from '../langfuse-observations.js';
 
 function makeClient(): LangfuseClient {
   return new LangfuseClient({
@@ -9,19 +10,34 @@ function makeClient(): LangfuseClient {
   });
 }
 
-function stubGet(client: LangfuseClient, response: unknown): void {
-  vi.spyOn(client as unknown as { _get: (path: string) => Promise<unknown> }, '_get')
-    .mockResolvedValue(response as Record<string, unknown>);
+type GetSpy = { _get: (path: string) => Promise<Record<string, unknown>> };
+
+/** Stubs `_get` and records every requested path. */
+function stubPaths(
+  client: LangfuseClient,
+  handler: (path: string) => Record<string, unknown>,
+): { calls: string[] } {
+  const calls: string[] = [];
+  vi.spyOn(client as unknown as GetSpy, '_get').mockImplementation(async (path: string) => {
+    calls.push(path);
+    return handler(path);
+  });
+  return { calls };
 }
 
-function captureGet(client: LangfuseClient): { calls: string[] } {
-  const calls: string[] = [];
-  vi.spyOn(client as unknown as { _get: (path: string) => Promise<unknown> }, '_get')
-    .mockImplementation(async (path: string) => {
-      calls.push(path);
-      return { data: [] };
-    });
-  return { calls };
+function queryOf(path: string): URLSearchParams {
+  return new URLSearchParams(path.split('?')[1] ?? '');
+}
+
+function row(overrides: Partial<ObservationV2Row>): ObservationV2Row {
+  return {
+    id: 'obs-1',
+    traceId: 'trace-1',
+    startTime: '2026-01-01T00:00:00.000Z',
+    endTime: '2026-01-01T00:00:02.000Z',
+    type: 'SPAN',
+    ...overrides,
+  };
 }
 
 describe('LangfuseClient.fetchSessionTraces', () => {
@@ -29,64 +45,62 @@ describe('LangfuseClient.fetchSessionTraces', () => {
     vi.restoreAllMocks();
   });
 
-  it('prefers the sessions endpoint for a session id', async () => {
+  it('reads observations v2 instead of the removed sessions endpoint', async () => {
     const client = makeClient();
-    const calls: string[] = [];
-    vi.spyOn(client as unknown as { _get: (path: string) => Promise<unknown> }, '_get')
-      .mockImplementation(async (path: string) => {
-        calls.push(path);
-        return { id: 'my-session-123', traces: [{ id: 'trace-1' }] };
-      });
-    const result = await client.fetchSessionTraces('my-session-123');
-    expect(result).toHaveLength(1);
-    expect(calls).toHaveLength(1);
-    expect(calls[0]).toBe('/api/public/sessions/my-session-123');
+    const { calls } = stubPaths(client, () => ({ data: [row({})], meta: {} }));
+    await client.fetchSessionTraces('my-session-123');
+
+    expect(calls[0].startsWith('/api/public/v2/observations?')).toBe(true);
+    expect(queryOf(calls[0]).get('sessionId')).toBe('my-session-123');
+    expect(queryOf(calls[0]).get('fields')).toContain('basic');
   });
 
-  it('URL-encodes the sessionId on the sessions endpoint', async () => {
+  it('URL-encodes the session id', async () => {
     const client = makeClient();
-    const calls: string[] = [];
-    vi.spyOn(client as unknown as { _get: (path: string) => Promise<unknown> }, '_get')
-      .mockImplementation(async (path: string) => {
-        calls.push(path);
-        return { id: 'encoded-session', traces: [{ id: 'trace-1' }] };
-      });
+    const { calls } = stubPaths(client, () => ({ data: [], meta: {} }));
     await client.fetchSessionTraces('session/with spaces&special=chars');
-    expect(calls[0]).toBe(`/api/public/sessions/${encodeURIComponent('session/with spaces&special=chars')}`);
+    expect(queryOf(calls[0]).get('sessionId')).toBe('session/with spaces&special=chars');
   });
 
-  it('falls back to the traces list when the sessions endpoint has no traces', async () => {
+  it('groups rows into one trace per traceId', async () => {
     const client = makeClient();
-    const calls: string[] = [];
-    vi.spyOn(client as unknown as { _get: (path: string) => Promise<unknown> }, '_get')
-      .mockImplementation(async (path: string) => {
-        calls.push(path);
-        if (path.startsWith('/api/public/sessions/')) {
-          return { id: 'empty-session', traces: [] };
-        }
-        return { data: [] };
-      });
-    const result = await client.fetchSessionTraces('empty-session');
-    expect(result).toEqual([]);
-    expect(calls.some(path => path.includes('sessionId=empty-session'))).toBe(true);
+    stubPaths(client, () => ({
+      data: [
+        row({ id: 'a', traceId: 'trace-1', isRootObservation: true, traceName: 'chat' }),
+        row({ id: 'b', traceId: 'trace-1', startTime: '2026-01-01T00:00:01.000Z' }),
+        row({ id: 'c', traceId: 'trace-2', startTime: '2026-01-01T00:00:05.000Z' }),
+      ],
+      meta: {},
+    }));
+
+    const traces = await client.fetchSessionTraces('session-abc');
+    expect(traces).toHaveLength(2);
+    expect(traces.map(trace => trace.id).sort()).toEqual(['trace-1', 'trace-2']);
+    expect(traces.find(trace => trace.id === 'trace-1')?.name).toBe('chat');
   });
 
-  it('returns traces embedded in the sessions endpoint response', async () => {
+  it('follows the cursor until it is absent', async () => {
     const client = makeClient();
-    const traces: Partial<LangfuseTrace>[] = [
-      { id: 'trace-1', name: 'chat' },
-      { id: 'trace-2', name: 'chat' },
-    ];
-    stubGet(client, { id: 'session-abc', traces });
-    const result = await client.fetchSessionTraces('session-abc');
-    expect(result).toHaveLength(2);
-    expect(result[0].id).toBe('trace-1');
-    expect(result[1].id).toBe('trace-2');
+    const { calls } = stubPaths(client, path => (
+      queryOf(path).get('cursor') === 'c1'
+        ? { data: [row({ id: 'b', traceId: 'trace-2' })], meta: {} }
+        : { data: [row({ id: 'a' })], meta: { cursor: 'c1' } }
+    ));
+
+    const traces = await client.fetchSessionTraces('session-abc');
+    expect(calls).toHaveLength(2);
+    expect(traces).toHaveLength(2);
+  });
+
+  it('returns an empty list when the API has no rows', async () => {
+    const client = makeClient();
+    stubPaths(client, () => ({ data: [], meta: {} }));
+    await expect(client.fetchSessionTraces('empty-session')).resolves.toEqual([]);
   });
 
   it('propagates errors thrown by the HTTP layer', async () => {
     const client = makeClient();
-    vi.spyOn(client as unknown as { _get: (path: string) => Promise<unknown> }, '_get')
+    vi.spyOn(client as unknown as GetSpy, '_get')
       .mockRejectedValue(new Error('Langfuse API error 401: Unauthorized'));
     await expect(client.fetchSessionTraces('any-session')).rejects.toThrow('401');
   });
@@ -97,33 +111,134 @@ describe('LangfuseClient.fetchFullTrace', () => {
     vi.restoreAllMocks();
   });
 
-  it('calls the API with the correct trace ID in the path', async () => {
+  it('filters observations v2 by traceId', async () => {
     const client = makeClient();
-    const { calls } = captureGet(client);
+    const { calls } = stubPaths(client, path => (
+      path.startsWith('/api/public/v3/scores') ? { data: [], meta: {} } : { data: [row({})], meta: {} }
+    ));
     await client.fetchFullTrace('trace-abc-123');
-    expect(calls).toHaveLength(1);
-    expect(calls[0]).toContain('trace-abc-123');
+    expect(calls[0].startsWith('/api/public/v2/observations?')).toBe(true);
+    expect(queryOf(calls[0]).get('traceId')).toBe('trace-abc-123');
   });
 
-  it('URL-encodes the trace ID', async () => {
+  it('throws when the trace has no observations instead of faking an empty trace', async () => {
     const client = makeClient();
-    const { calls } = captureGet(client);
-    await client.fetchFullTrace('trace/with-slash');
-    expect(calls[0]).toContain(encodeURIComponent('trace/with-slash'));
+    stubPaths(client, () => ({ data: [], meta: {} }));
+    await expect(client.fetchFullTrace('missing-trace')).rejects.toThrow(/has no observations/);
   });
 
-  it('returns the full trace object from the API response', async () => {
+  it('keeps a Langfuse web path so session links keep working', async () => {
     const client = makeClient();
-    const fullTrace = { id: 'trace-1', name: 'run', observations: [{ id: 'obs-1' }] };
-    stubGet(client, fullTrace);
-    const result = await client.fetchFullTrace('trace-1');
-    expect(result.id).toBe('trace-1');
-    expect(result.observations).toHaveLength(1);
+    stubPaths(client, path => (
+      path.startsWith('/api/public/v3/scores')
+        ? { data: [], meta: {} }
+        : { data: [row({ projectId: 'proj-1' })], meta: {} }
+    ));
+    const trace = await client.fetchFullTrace('trace-1');
+    expect(trace.htmlPath).toBe('/project/proj-1/traces/trace-1');
   });
 
-  it('propagates errors thrown by the HTTP layer', async () => {
+  it('maps rows to observations with parsed input, usage and cost', async () => {
     const client = makeClient();
-    vi.spyOn(client as unknown as { _get: (path: string) => Promise<unknown> }, '_get')
+    stubPaths(client, path => (
+      path.startsWith('/api/public/v3/scores')
+        ? { data: [], meta: {} }
+        : {
+          data: [
+            row({ id: 'root', isRootObservation: true, input: '{"q":1}', output: 'done' }),
+            row({
+              id: 'gen',
+              parentObservationId: 'root',
+              type: 'GENERATION',
+              model: 'gpt-4o',
+              usageDetails: { input: 10, output: 5 },
+              costDetails: { total: 0.25 },
+            }),
+          ],
+          meta: {},
+        }
+    ));
+
+    const trace = await client.fetchFullTrace('trace-1');
+    expect(trace.id).toBe('trace-1');
+    expect(trace.observations).toHaveLength(2);
+    expect(trace.observations[0].input).toEqual({ q: 1 });
+    expect(trace.observations[1].usage).toEqual({ input: 10, output: 5, total: 15 });
+    expect(trace.usage).toEqual({ input: 10, output: 5, total: 15 });
+    expect(trace.totalCost).toBe(0.25);
+    // null/absent numerics stay undefined instead of becoming 0
+    expect(trace.observations[0].latency).toBeUndefined();
+  });
+
+  it('attaches numeric scores from the v3 scores endpoint with subject fields requested', async () => {
+    const client = makeClient();
+    const { calls } = stubPaths(client, path => (
+      path.startsWith('/api/public/v3/scores')
+        ? {
+          data: [{
+            id: 'score-1',
+            name: 'accuracy',
+            dataType: 'NUMERIC',
+            value: 0.912,
+            timestamp: '2026-01-01T00:00:00.000Z',
+            comment: 'looks good',
+            subject: { kind: 'trace', id: 'trace-1' },
+          }],
+          meta: {},
+        }
+        : { data: [row({})], meta: {} }
+    ));
+
+    const trace = await client.fetchFullTrace('trace-1');
+    expect(trace.scores).toHaveLength(1);
+    expect(trace.scores?.[0].value).toBe(0.912);
+    expect(trace.scores?.[0].traceId).toBe('trace-1');
+    expect(trace.scores?.[0].comment).toBe('looks good');
+    const scoreCall = calls.find(path => path.startsWith('/api/public/v3/scores')) ?? '';
+    expect(queryOf(scoreCall).get('fields')).toBe('subject,details');
+  });
+
+  it('keeps categorical score values out of the numeric field', async () => {
+    const client = makeClient();
+    stubPaths(client, path => (
+      path.startsWith('/api/public/v3/scores')
+        ? {
+          data: [{
+            id: 'score-2',
+            name: 'verdict',
+            dataType: 'CATEGORICAL',
+            value: 'good',
+            subject: { kind: 'observation', id: 'obs-1', traceId: 'trace-1' },
+          }],
+          meta: {},
+        }
+        : { data: [row({})], meta: {} }
+    ));
+
+    const trace = await client.fetchFullTrace('trace-1');
+    expect(trace.scores?.[0].value).toBeNull();
+    expect(trace.scores?.[0].stringValue).toBe('good');
+    expect(trace.scores?.[0].observationId).toBe('obs-1');
+    expect(trace.scores?.[0].traceId).toBe('trace-1');
+  });
+
+  it('still returns the trace when scores fail to load', async () => {
+    const client = makeClient();
+    vi.spyOn(client as unknown as GetSpy, '_get').mockImplementation(async (path: string) => {
+      if (path.startsWith('/api/public/v3/scores')) {
+        throw new Error('Langfuse API error 500: boom');
+      }
+      return { data: [row({})], meta: {} };
+    });
+
+    const trace = await client.fetchFullTrace('trace-1');
+    expect(trace.id).toBe('trace-1');
+    expect(trace.scores).toBeUndefined();
+  });
+
+  it('propagates observation errors thrown by the HTTP layer', async () => {
+    const client = makeClient();
+    vi.spyOn(client as unknown as GetSpy, '_get')
       .mockRejectedValue(new Error('Langfuse API error 404: Not Found'));
     await expect(client.fetchFullTrace('missing-trace')).rejects.toThrow('404');
   });
@@ -134,29 +249,47 @@ describe('LangfuseClient.fetchRecentSessions', () => {
     vi.restoreAllMocks();
   });
 
-  it('calls the sessions API with limit and page parameters', async () => {
+  it('requests a bounded observation window and derives sessions from it', async () => {
     const client = makeClient();
-    const { calls } = captureGet(client);
-    await client.fetchRecentSessions(10);
-    expect(calls).toHaveLength(1);
-    expect(calls[0]).toBe('/api/public/sessions?limit=10&page=1');
+    const { calls } = stubPaths(client, () => ({
+      data: [
+        row({ id: 'a', sessionId: 'session-1', startTime: '2026-01-01T00:00:00.000Z' }),
+        row({ id: 'b', sessionId: 'session-2', startTime: '2026-01-02T00:00:00.000Z' }),
+      ],
+      meta: {},
+    }));
+
+    const sessions = await client.fetchRecentSessions(10);
+    const query = queryOf(calls[0]);
+    expect(calls[0].startsWith('/api/public/v2/observations?')).toBe(true);
+    expect(query.get('fromStartTime')).toBeTruthy();
+    expect(query.get('toStartTime')).toBeTruthy();
+    expect(sessions.map(session => session.id)).toEqual(['session-2', 'session-1']);
   });
 
   it('clamps the limit between 1 and 100', async () => {
     const client = makeClient();
-    const { calls } = captureGet(client);
-    await client.fetchRecentSessions(500);
-    expect(calls[0]).toContain('limit=100');
+    const { calls } = stubPaths(client, () => ({
+      data: [row({ sessionId: 'session-1' })],
+      meta: {},
+    }));
+    const sessions = await client.fetchRecentSessions(500);
+    expect(sessions.length).toBeLessThanOrEqual(100);
+    expect(queryOf(calls[0]).get('limit')).toBe('100');
   });
 
-  it('returns sessions from the API response', async () => {
+  it('sets session createdAt from the earliest observation', async () => {
     const client = makeClient();
-    stubGet(client, {
-      data: [{ id: 'session-1', createdAt: '2026-01-01T00:00:00.000Z' }],
-    });
-    const result = await client.fetchRecentSessions(5);
-    expect(result).toHaveLength(1);
-    expect(result[0].id).toBe('session-1');
+    stubPaths(client, () => ({
+      data: [
+        row({ id: 'a', sessionId: 'session-1', startTime: '2026-01-02T00:00:00.000Z' }),
+        row({ id: 'b', sessionId: 'session-1', startTime: '2026-01-01T00:00:00.000Z' }),
+      ],
+      meta: {},
+    }));
+
+    const [session] = await client.fetchRecentSessions(5);
+    expect(session.createdAt).toBe('2026-01-01T00:00:00.000Z');
   });
 });
 
@@ -167,7 +300,7 @@ describe('LangfuseClient constructor', () => {
       publicKey: 'pk',
       secretKey: 'sk',
     });
-    const { calls } = captureGet(client);
+    const { calls } = stubPaths(client, () => ({ data: [], meta: {} }));
     client.fetchSessionTraces('s').catch(() => {});
     expect(calls[0]).not.toMatch(/\/\//);
   });

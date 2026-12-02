@@ -163,8 +163,8 @@ vscode.commands.executeCommand('langfuse.autoRefreshIfOpen', {
 ## How it works
 
 1. Your backend instruments LLM calls with the Langfuse SDK and sets `sessionId` on each trace.
-2. This extension queries the Langfuse REST API (`GET /api/public/traces?sessionId=…` and `GET /api/public/traces/{traceId}` per trace).
-3. Traces render in a webview panel beside the editor; the sidebar lists recent sessions from `GET /api/public/sessions`.
+2. This extension queries the Langfuse REST API through `GET /api/public/v2/observations`, the read endpoint that replaced the v1 `traces`/`sessions` endpoints Langfuse removed on 2026-11-16. Traces and sessions are rebuilt client-side by grouping observation rows on `traceId`/`sessionId`.
+3. Traces render in a webview panel beside the editor; the sidebar lists recent sessions derived from the same observations, and trace scores come from `GET /api/public/v3/scores`.
 
 ## Development
 
