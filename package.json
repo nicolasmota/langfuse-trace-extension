@@ -258,7 +258,7 @@
     "test:watch": "vitest"
   },
   "devDependencies": {
-    "@eslint/js": "^9.39.5",
+    "@eslint/js": "^10.0.1",
     "@types/node": "20.x",
     "@types/vscode": "^1.96.2",
     "@vscode/vsce": "^3.9.2",
