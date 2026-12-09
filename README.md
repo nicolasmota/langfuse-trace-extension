@@ -108,6 +108,8 @@ A running Langfuse instance with API access:
 - **Local (Docker):** follow the [self-host guide](https://langfuse.com/docs/deployment/local) — defaults work out of the box
 - **Cloud:** [cloud.langfuse.com](https://cloud.langfuse.com) — set your project API keys in settings
 
+**Compatibility:** Langfuse Cloud removed the v1 `traces`/`sessions` read endpoints on 2026-11-16, so the extension reads through the Observations API v2 and Scores API v3 (Langfuse Cloud and self-hosted v4+). Older self-hosted servers that do not serve v2 are detected automatically (the v2 call answers `404`) and use the legacy v1 endpoints instead.
+
 The extension talks directly to the host you configure. With a local instance, data stays on your machine; with cloud Langfuse, requests go to your cloud project.
 
 ## MCP (Cursor)
@@ -174,10 +176,30 @@ make dev            # open Extension Development Host (Cursor or VS Code)
 make package        # build langfuse-traces.vsix
 make install-local  # install .vsix in the current editor window
 make test           # run unit tests
+make mock           # demo Langfuse API on http://127.0.0.1:3000 (legacy v1 endpoints)
 make doctor         # diagnostics when the extension does not show up
 ```
 
 Override the editor with `make dev IDE=code` if you prefer VS Code over Cursor.
+
+### Quality checks
+
+Every pull request must pass the same checks that CI runs (`verify`, `audit` and `package`):
+
+```bash
+npm run lint        # ESLint
+npm run typecheck   # tsc over sources and tests
+npm test            # vitest
+npm run compile     # build to out/
+npm audit --omit=dev --audit-level=high
+```
+
+`main` is protected: changes go through a pull request with those checks green. Dependabot opens weekly updates for npm and GitHub Actions; `@types/vscode` is bumped manually together with `engines.vscode`.
+
+### Releasing
+
+1. Bump `version` in `package.json` (and the lockfile) in a pull request and merge it.
+2. Push a tag matching that version (for example `v0.5.2`). The **Publish** workflow checks that the tag equals the `package.json` version, runs lint, type-check, tests and audit, then publishes to the VS Code Marketplace and Open VSX and creates the GitHub Release.
 
 ## License
 
