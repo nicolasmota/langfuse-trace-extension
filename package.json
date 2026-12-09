@@ -258,14 +258,14 @@
     "test:watch": "vitest"
   },
   "devDependencies": {
-    "@eslint/js": "^9.39.5",
-    "@types/node": "20.x",
-    "@types/vscode": "^1.96.2",
-    "@vscode/vsce": "^3.9.2",
-    "eslint": "^9.39.5",
+    "@eslint/js": "^10.0.1",
+    "@types/node": "26.x",
+    "@types/vscode": "^1.146.0",
+    "@vscode/vsce": "^4.1.1",
+    "eslint": "^10.16.0",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.75.0",
-    "vitest": "^2.1.9"
+    "vitest": "^5.1.2"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
