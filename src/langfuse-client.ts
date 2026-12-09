@@ -1,6 +1,14 @@
 import * as https from 'https';
 import * as http from 'http';
 import { isRetryableLangfuseNetworkError, langfuseHostCandidates, normalizeLangfuseHost } from './langfuse-hosts.js';
+import {
+  OBSERVATION_FIELD_GROUPS,
+  ObservationV2Row,
+  rowsToSessions,
+  rowsToTrace,
+  rowsToTraces,
+  toScore,
+} from './langfuse-observations.js';
 
 export interface LangfuseConfig {
   host: string;
@@ -104,6 +112,8 @@ const DEFAULT_PUBLIC_KEY = 'pk-lf-local-dev';
 const DEFAULT_SECRET_KEY = 'sk-lf-local-dev';
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const TRACE_LIST_LOOKBACK_DAYS = 30;
+const OBSERVATION_PAGE_SIZE = 100;
+const SESSION_MAX_PAGES = 50;
 
 /** Returns default Langfuse configuration for local development. */
 export function defaultLangfuseConfig(): LangfuseConfig {
@@ -146,55 +156,134 @@ export class LangfuseClient {
   }
 
   /**
-   * Fetches traces for a session, preferring the faster sessions endpoint and falling
-   * back to the legacy traces list with a bounded date range.
+   * Fetches the traces of one session.
+   *
+   * The v1 `sessions` endpoints are gone, so traces are rebuilt from the
+   * observations carrying this sessionId.
    */
   async fetchSessionTraces(sessionId: string): Promise<LangfuseTrace[]> {
-    try {
-      const session = await this._getWithFallback(
-        `/api/public/sessions/${encodeURIComponent(sessionId)}`,
-      ) as unknown as LangfuseSession;
-      if (Array.isArray(session.traces) && session.traces.length > 0) {
-        return session.traces;
-      }
-    } catch {
-      // Fall back to the traces list endpoint below.
-    }
-
-    const fromTimestamp = new Date(
-      Date.now() - TRACE_LIST_LOOKBACK_DAYS * 24 * 60 * 60 * 1000,
-    ).toISOString();
-    const data = await this._getWithFallback(
-      `/api/public/traces?sessionId=${encodeURIComponent(sessionId)}`
-      + `&limit=50&fromTimestamp=${encodeURIComponent(fromTimestamp)}`,
-    );
-    return (data?.data ?? []) as LangfuseTrace[];
+    // shortcut: 5000-row cap per session (50 pages x 100), upgrade to a
+    // time-windowed sweep if a session ever exceeds that.
+    const rows = await this._fetchObservationRows({ sessionId, maxPages: SESSION_MAX_PAGES });
+    return rowsToTraces(rows);
   }
 
   /**
-   * Fetches the most recent Langfuse sessions for the configured project.
-   * Results are ordered newest-first by the API.
+   * Fetches the most recent sessions for the configured project, newest-first.
+   * Sessions are derived from observations in a bounded time window.
    */
   async fetchRecentSessions(limit = 10): Promise<LangfuseSession[]> {
     const safeLimit = Math.max(1, Math.min(limit, 100));
-    const data = await this._getWithFallback(`/api/public/sessions?limit=${safeLimit}&page=1`);
-    return (data?.data ?? []) as LangfuseSession[];
+    const toStartTime = new Date().toISOString();
+    const fromStartTime = new Date(
+      Date.now() - TRACE_LIST_LOOKBACK_DAYS * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    const rows = await this._fetchObservationRows({
+      fromStartTime,
+      toStartTime,
+      // shortcut: 10 pages x 100 rows for the whole project window; the v2
+      // endpoint has no sort parameter, so page 1 is assumed newest-first.
+      maxPages: 10,
+      stopWhen: (collected) => rowsToSessions(collected).length >= safeLimit,
+    });
+    return rowsToSessions(rows).slice(0, safeLimit);
   }
 
   /**
-   * Fetches a single trace by ID including its full observations list.
+   * Fetches a single trace by ID with all of its observations and scores.
    *
-   * Uses `GET /api/public/traces/{traceId}` instead of the observations list
-   * endpoint because the single-trace endpoint returns ALL observations
-   * embedded in the response (matching what the Langfuse web UI shows).
-   * The observations list endpoint (`/api/public/observations?traceId=...`)
-   * only returns observations recorded directly against that trace ID and
-   * misses observations from sub-agents recorded under different trace IDs
-   * that Langfuse stitches together internally.
+   * Observations come from v2 filtered on traceId, which returns every
+   * observation recorded against that trace. Scores live on a separate
+   * endpoint now; failing to load them must not hide the trace itself.
    */
   async fetchFullTrace(traceId: string): Promise<LangfuseTrace & { observations: LangfuseObservation[] }> {
-    const data = await this._getWithFallback(`/api/public/traces/${encodeURIComponent(traceId)}`);
-    return data as unknown as LangfuseTrace & { observations: LangfuseObservation[] };
+    const rows = await this._fetchObservationRows({ traceId });
+    if (rows.length === 0) {
+      throw new Error(`Langfuse trace ${traceId} has no observations`);
+    }
+    const trace = rowsToTrace(traceId, rows);
+    try {
+      trace.scores = await this._fetchScores(traceId);
+    } catch {
+      trace.scores = undefined;
+    }
+    return trace;
+  }
+
+  /**
+   * Loads the scores attached to a trace (best effort, feature is additive).
+   *
+   * `fields=subject,details` is required: without it v3 returns no subject, so
+   * scores cannot be matched to a trace or observation, and no comment.
+   */
+  private async _fetchScores(traceId: string): Promise<LangfuseScore[]> {
+    const scores: LangfuseScore[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+
+    for (let page = 0; page < 5; page++) {
+      const params = new URLSearchParams({ traceId, limit: '100', fields: 'subject,details' });
+      if (cursor) { params.set('cursor', cursor); }
+      const data = await this._getWithFallback(`/api/public/v3/scores?${params.toString()}`);
+      for (const row of (data?.data ?? []) as Array<Record<string, unknown>>) {
+        scores.push(toScore(row));
+      }
+
+      const nextCursor = (data?.meta as { cursor?: string | null } | undefined)?.cursor ?? undefined;
+      if (!nextCursor || seenCursors.has(nextCursor)) {
+        break;
+      }
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    }
+
+    return scores;
+  }
+
+  /**
+   * Drains `GET /api/public/v2/observations` for one query.
+   *
+   * Pages continue while `meta.cursor` is set: a page may be empty or short and
+   * still have more rows behind it. A repeated cursor or maxPages ends the loop.
+   */
+  private async _fetchObservationRows(query: {
+    traceId?: string;
+    sessionId?: string;
+    fromStartTime?: string;
+    toStartTime?: string;
+    maxPages?: number;
+    stopWhen?: (rows: ObservationV2Row[]) => boolean;
+  }): Promise<ObservationV2Row[]> {
+    const rows: ObservationV2Row[] = [];
+    const seenCursors = new Set<string>();
+    const maxPages = query.maxPages ?? 10;
+    let cursor: string | undefined;
+
+    for (let page = 0; page < maxPages; page++) {
+      const params = new URLSearchParams();
+      params.set('fields', OBSERVATION_FIELD_GROUPS);
+      params.set('limit', String(OBSERVATION_PAGE_SIZE));
+      if (query.fromStartTime) { params.set('fromStartTime', query.fromStartTime); }
+      if (query.toStartTime) { params.set('toStartTime', query.toStartTime); }
+      if (query.traceId) { params.set('traceId', query.traceId); }
+      if (query.sessionId) { params.set('sessionId', query.sessionId); }
+      if (cursor) { params.set('cursor', cursor); }
+
+      const data = await this._getWithFallback(`/api/public/v2/observations?${params.toString()}`);
+      rows.push(...((data?.data ?? []) as ObservationV2Row[]));
+
+      const nextCursor = (data?.meta as { cursor?: string | null } | undefined)?.cursor ?? undefined;
+      if (!nextCursor || seenCursors.has(nextCursor)) {
+        break;
+      }
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+      if (query.stopWhen?.(rows)) {
+        break;
+      }
+    }
+
+    return rows;
   }
 
   private async _getWithFallback(path: string): Promise<Record<string, unknown>> {
