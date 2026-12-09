@@ -13,7 +13,7 @@ function createMemento(): vscode.Memento {
   const store = new Map<string, unknown>();
   return {
     keys: () => [...store.keys()],
-    get: <T>(key: string, defaultValue: T) => (store.has(key) ? store.get(key) as T : defaultValue),
+    get: <T>(key: string, defaultValue?: T) => (store.has(key) ? store.get(key) as T : defaultValue),
     update: async (key: string, value: unknown) => { store.set(key, value); },
   };
 }

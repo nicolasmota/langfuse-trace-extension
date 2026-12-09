@@ -4,7 +4,7 @@ import { LangfuseClient } from '../langfuse-client.js';
 
 function makeMemento(hidden: string[] = []) {
   return {
-    get: vi.fn((key: string, defaultValue: unknown) => {
+    get: vi.fn((key: string, defaultValue?: unknown) => {
       if (key === 'langfuse.hiddenSessions') { return hidden; }
       return defaultValue;
     }),
