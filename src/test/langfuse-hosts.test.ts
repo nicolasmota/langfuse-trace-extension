@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  isMissingEndpointError,
   isRetryableLangfuseNetworkError,
   langfuseHostCandidates,
   normalizeLangfuseHost,
@@ -24,5 +25,14 @@ describe('isRetryableLangfuseNetworkError', () => {
     expect(isRetryableLangfuseNetworkError('Langfuse request failed: read ECONNRESET')).toBe(true);
     expect(isRetryableLangfuseNetworkError('Langfuse request timed out after 30s')).toBe(true);
     expect(isRetryableLangfuseNetworkError('Langfuse API error 401: Unauthorized')).toBe(false);
+  });
+});
+
+describe('isMissingEndpointError', () => {
+  it('matches only HTTP 404 responses from the Langfuse API', () => {
+    expect(isMissingEndpointError('Langfuse API error 404: Not Found')).toBe(true);
+    expect(isMissingEndpointError('Langfuse API error 410: removed')).toBe(false);
+    expect(isMissingEndpointError('Langfuse API error 500: boom')).toBe(false);
+    expect(isMissingEndpointError('Langfuse request failed: read ECONNRESET')).toBe(false);
   });
 });

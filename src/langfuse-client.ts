@@ -1,8 +1,14 @@
 import * as https from 'https';
 import * as http from 'http';
-import { isRetryableLangfuseNetworkError, langfuseHostCandidates, normalizeLangfuseHost } from './langfuse-hosts.js';
+import {
+  isMissingEndpointError,
+  isRetryableLangfuseNetworkError,
+  langfuseHostCandidates,
+  normalizeLangfuseHost,
+} from './langfuse-hosts.js';
 import {
   OBSERVATION_FIELD_GROUPS,
+  OBSERVATION_LIST_FIELD_GROUPS,
   ObservationV2Row,
   rowsToSessions,
   rowsToTrace,
@@ -112,8 +118,13 @@ const DEFAULT_PUBLIC_KEY = 'pk-lf-local-dev';
 const DEFAULT_SECRET_KEY = 'sk-lf-local-dev';
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const TRACE_LIST_LOOKBACK_DAYS = 30;
-const OBSERVATION_PAGE_SIZE = 100;
-const SESSION_MAX_PAGES = 50;
+const OBSERVATION_FULL_PAGE_SIZE = 100;
+const OBSERVATION_LIST_PAGE_SIZE = 1000;
+const FULL_TRACE_MAX_PAGES = 50;
+const SESSION_MAX_PAGES = 10;
+const RECENT_SESSIONS_MAX_PAGES = 10;
+
+type ApiGeneration = 'modern' | 'legacy';
 
 /** Returns default Langfuse configuration for local development. */
 export function defaultLangfuseConfig(): LangfuseConfig {
@@ -143,6 +154,7 @@ export class LangfuseClient {
   private readonly _hosts: string[];
   private readonly _authHeader: string;
   private _activeHostIndex = 0;
+  private _apiGeneration: ApiGeneration | undefined;
 
   constructor(config: LangfuseConfig) {
     this._hosts = langfuseHostCandidates(config.host);
@@ -158,35 +170,54 @@ export class LangfuseClient {
   /**
    * Fetches the traces of one session.
    *
-   * The v1 `sessions` endpoints are gone, so traces are rebuilt from the
-   * observations carrying this sessionId.
+   * Uses the Observations API v2 with a lightweight field set (no input/output),
+   * since callers only need trace ids, aggregates and timestamps; the payload of
+   * each trace is loaded by `fetchFullTrace`. Falls back to the v1 sessions and
+   * traces endpoints on servers that do not expose v2.
    */
   async fetchSessionTraces(sessionId: string): Promise<LangfuseTrace[]> {
-    // shortcut: 5000-row cap per session (50 pages x 100), upgrade to a
-    // time-windowed sweep if a session ever exceeds that.
-    const rows = await this._fetchObservationRows({ sessionId, maxPages: SESSION_MAX_PAGES });
-    return rowsToTraces(rows);
+    return this._withLegacyFallback(
+      async () => {
+        const rows = await this._fetchObservationRows({
+          sessionId,
+          fields: OBSERVATION_LIST_FIELD_GROUPS,
+          pageSize: OBSERVATION_LIST_PAGE_SIZE,
+          maxPages: SESSION_MAX_PAGES,
+        });
+        return rowsToTraces(rows);
+      },
+      () => this._fetchSessionTracesLegacy(sessionId),
+    );
   }
 
   /**
    * Fetches the most recent sessions for the configured project, newest-first.
-   * Sessions are derived from observations in a bounded time window.
+   *
+   * Sessions are derived from observations in a bounded time window. The v2
+   * endpoint always sorts by `startTime` descending, so the first pages hold the
+   * most recent activity. Falls back to the v1 sessions endpoint on servers that
+   * do not expose v2.
    */
   async fetchRecentSessions(limit = 10): Promise<LangfuseSession[]> {
     const safeLimit = Math.max(1, Math.min(limit, 100));
-    const toStartTime = new Date().toISOString();
-    const fromStartTime = new Date(
-      Date.now() - TRACE_LIST_LOOKBACK_DAYS * 24 * 60 * 60 * 1000,
-    ).toISOString();
-    const rows = await this._fetchObservationRows({
-      fromStartTime,
-      toStartTime,
-      // shortcut: 10 pages x 100 rows for the whole project window; the v2
-      // endpoint has no sort parameter, so page 1 is assumed newest-first.
-      maxPages: 10,
-      stopWhen: (collected) => rowsToSessions(collected).length >= safeLimit,
-    });
-    return rowsToSessions(rows).slice(0, safeLimit);
+    return this._withLegacyFallback(
+      async () => {
+        const toStartTime = new Date().toISOString();
+        const fromStartTime = new Date(
+          Date.now() - TRACE_LIST_LOOKBACK_DAYS * 24 * 60 * 60 * 1000,
+        ).toISOString();
+        const rows = await this._fetchObservationRows({
+          fromStartTime,
+          toStartTime,
+          fields: OBSERVATION_LIST_FIELD_GROUPS,
+          pageSize: OBSERVATION_LIST_PAGE_SIZE,
+          maxPages: RECENT_SESSIONS_MAX_PAGES,
+          stopWhen: (collected) => rowsToSessions(collected).length >= safeLimit,
+        });
+        return rowsToSessions(rows).slice(0, safeLimit);
+      },
+      () => this._fetchRecentSessionsLegacy(safeLimit),
+    );
   }
 
   /**
@@ -194,20 +225,94 @@ export class LangfuseClient {
    *
    * Observations come from v2 filtered on traceId, which returns every
    * observation recorded against that trace. Scores live on a separate
-   * endpoint now; failing to load them must not hide the trace itself.
+   * endpoint now; failing to load them must not hide the trace itself. Falls
+   * back to `GET /api/public/traces/{traceId}` on servers that do not expose v2.
    */
   async fetchFullTrace(traceId: string): Promise<LangfuseTrace & { observations: LangfuseObservation[] }> {
-    const rows = await this._fetchObservationRows({ traceId });
-    if (rows.length === 0) {
-      throw new Error(`Langfuse trace ${traceId} has no observations`);
+    return this._withLegacyFallback(
+      async () => {
+        const rows = await this._fetchObservationRows({
+          traceId,
+          fields: OBSERVATION_FIELD_GROUPS,
+          pageSize: OBSERVATION_FULL_PAGE_SIZE,
+          maxPages: FULL_TRACE_MAX_PAGES,
+        });
+        if (rows.length === 0) {
+          throw new Error(`Langfuse trace ${traceId} has no observations`);
+        }
+        const trace = rowsToTrace(traceId, rows);
+        try {
+          trace.scores = await this._fetchScores(traceId);
+        } catch {
+          trace.scores = undefined;
+        }
+        return trace;
+      },
+      () => this._fetchFullTraceLegacy(traceId),
+    );
+  }
+
+  /**
+   * Runs the Observations API v2 strategy and, when the server does not expose
+   * that endpoint (404 on self-hosted deployments older than Langfuse v4),
+   * switches this client to the v1 strategy for the rest of its lifetime.
+   */
+  private async _withLegacyFallback<T>(modern: () => Promise<T>, legacy: () => Promise<T>): Promise<T> {
+    if (this._apiGeneration === 'legacy') {
+      return legacy();
     }
-    const trace = rowsToTrace(traceId, rows);
     try {
-      trace.scores = await this._fetchScores(traceId);
-    } catch {
-      trace.scores = undefined;
+      const result = await modern();
+      this._apiGeneration = 'modern';
+      return result;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (this._apiGeneration === 'modern' || !isMissingEndpointError(message)) {
+        throw err;
+      }
+      this._apiGeneration = 'legacy';
+      return legacy();
     }
-    return trace;
+  }
+
+  /** v1: traces of a session via the sessions endpoint, then the traces list. */
+  private async _fetchSessionTracesLegacy(sessionId: string): Promise<LangfuseTrace[]> {
+    const session = await this._getWithFallback(
+      `/api/public/sessions/${encodeURIComponent(sessionId)}`,
+    ).then(
+      (data) => data as unknown as LangfuseSession,
+      () => undefined,
+    );
+    if (session && Array.isArray(session.traces) && session.traces.length > 0) {
+      return session.traces;
+    }
+    return this._fetchSessionTracesListLegacy(sessionId);
+  }
+
+  /** v1: traces list endpoint with a bounded date range. */
+  private async _fetchSessionTracesListLegacy(sessionId: string): Promise<LangfuseTrace[]> {
+    const fromTimestamp = new Date(
+      Date.now() - TRACE_LIST_LOOKBACK_DAYS * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    const data = await this._getWithFallback(
+      `/api/public/traces?sessionId=${encodeURIComponent(sessionId)}`
+      + `&limit=50&fromTimestamp=${encodeURIComponent(fromTimestamp)}`,
+    );
+    return (data?.data ?? []) as LangfuseTrace[];
+  }
+
+  /** v1: recent sessions list. */
+  private async _fetchRecentSessionsLegacy(limit: number): Promise<LangfuseSession[]> {
+    const data = await this._getWithFallback(`/api/public/sessions?limit=${limit}&page=1`);
+    return (data?.data ?? []) as LangfuseSession[];
+  }
+
+  /** v1: single trace endpoint, which embeds observations and scores. */
+  private async _fetchFullTraceLegacy(
+    traceId: string,
+  ): Promise<LangfuseTrace & { observations: LangfuseObservation[] }> {
+    const data = await this._getWithFallback(`/api/public/traces/${encodeURIComponent(traceId)}`);
+    return data as unknown as LangfuseTrace & { observations: LangfuseObservation[] };
   }
 
   /**
@@ -251,18 +356,19 @@ export class LangfuseClient {
     sessionId?: string;
     fromStartTime?: string;
     toStartTime?: string;
-    maxPages?: number;
+    fields: string;
+    pageSize: number;
+    maxPages: number;
     stopWhen?: (rows: ObservationV2Row[]) => boolean;
   }): Promise<ObservationV2Row[]> {
     const rows: ObservationV2Row[] = [];
     const seenCursors = new Set<string>();
-    const maxPages = query.maxPages ?? 10;
     let cursor: string | undefined;
 
-    for (let page = 0; page < maxPages; page++) {
+    for (let page = 0; page < query.maxPages; page++) {
       const params = new URLSearchParams();
-      params.set('fields', OBSERVATION_FIELD_GROUPS);
-      params.set('limit', String(OBSERVATION_PAGE_SIZE));
+      params.set('fields', query.fields);
+      params.set('limit', String(query.pageSize));
       if (query.fromStartTime) { params.set('fromStartTime', query.fromStartTime); }
       if (query.toStartTime) { params.set('toStartTime', query.toStartTime); }
       if (query.traceId) { params.set('traceId', query.traceId); }

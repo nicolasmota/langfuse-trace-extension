@@ -18,6 +18,13 @@ import type {
 export const OBSERVATION_FIELD_GROUPS =
   'core,basic,time,io,metadata,model,usage,prompt,metrics,trace_context';
 
+/**
+ * Field groups for listing sessions and session traces. Omits the heavy
+ * `io`, `metadata`, `model` and `prompt` groups: lists only need identity,
+ * timing, usage/cost aggregates and trace-level attributes.
+ */
+export const OBSERVATION_LIST_FIELD_GROUPS = 'core,basic,time,usage,metrics,trace_context';
+
 /** Row shape of `GET /api/public/v2/observations` for the field groups above. */
 export interface ObservationV2Row {
   id: string;

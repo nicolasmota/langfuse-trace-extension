@@ -55,6 +55,17 @@ describe('LangfuseClient.fetchSessionTraces', () => {
     expect(queryOf(calls[0]).get('fields')).toContain('basic');
   });
 
+  it('requests a lightweight field set without input/output in large pages', async () => {
+    const client = makeClient();
+    const { calls } = stubPaths(client, () => ({ data: [row({})], meta: {} }));
+    await client.fetchSessionTraces('my-session-123');
+
+    const query = queryOf(calls[0]);
+    expect(query.get('fields')?.split(',')).not.toContain('io');
+    expect(query.get('fields')?.split(',')).toContain('usage');
+    expect(query.get('limit')).toBe('1000');
+  });
+
   it('URL-encodes the session id', async () => {
     const client = makeClient();
     const { calls } = stubPaths(client, () => ({ data: [], meta: {} }));
@@ -119,6 +130,8 @@ describe('LangfuseClient.fetchFullTrace', () => {
     await client.fetchFullTrace('trace-abc-123');
     expect(calls[0].startsWith('/api/public/v2/observations?')).toBe(true);
     expect(queryOf(calls[0]).get('traceId')).toBe('trace-abc-123');
+    expect(queryOf(calls[0]).get('fields')?.split(',')).toContain('io');
+    expect(queryOf(calls[0]).get('limit')).toBe('100');
   });
 
   it('throws when the trace has no observations instead of faking an empty trace', async () => {
@@ -239,8 +252,8 @@ describe('LangfuseClient.fetchFullTrace', () => {
   it('propagates observation errors thrown by the HTTP layer', async () => {
     const client = makeClient();
     vi.spyOn(client as unknown as GetSpy, '_get')
-      .mockRejectedValue(new Error('Langfuse API error 404: Not Found'));
-    await expect(client.fetchFullTrace('missing-trace')).rejects.toThrow('404');
+      .mockRejectedValue(new Error('Langfuse API error 500: boom'));
+    await expect(client.fetchFullTrace('some-trace')).rejects.toThrow('500');
   });
 });
 
@@ -275,7 +288,7 @@ describe('LangfuseClient.fetchRecentSessions', () => {
     }));
     const sessions = await client.fetchRecentSessions(500);
     expect(sessions.length).toBeLessThanOrEqual(100);
-    expect(queryOf(calls[0]).get('limit')).toBe('100');
+    expect(queryOf(calls[0]).get('limit')).toBe('1000');
   });
 
   it('sets session createdAt from the earliest observation', async () => {
@@ -290,6 +303,102 @@ describe('LangfuseClient.fetchRecentSessions', () => {
 
     const [session] = await client.fetchRecentSessions(5);
     expect(session.createdAt).toBe('2026-01-01T00:00:00.000Z');
+  });
+});
+
+describe('LangfuseClient legacy fallback for servers without Observations API v2', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const missingV2 = 'Langfuse API error 404: Not Found';
+
+  it('falls back to the v1 trace endpoint for fetchFullTrace', async () => {
+    const client = makeClient();
+    const { calls } = stubPaths(client, (path) => {
+      if (path.startsWith('/api/public/v2/')) {
+        throw new Error(missingV2);
+      }
+      return { id: 'trace-1', observations: [{ id: 'obs-1' }] };
+    });
+
+    const trace = await client.fetchFullTrace('trace-1');
+    expect(trace.observations).toHaveLength(1);
+    expect(calls[calls.length - 1]).toBe('/api/public/traces/trace-1');
+  });
+
+  it('falls back to the v1 sessions endpoint for fetchRecentSessions', async () => {
+    const client = makeClient();
+    const { calls } = stubPaths(client, (path) => {
+      if (path.startsWith('/api/public/v2/')) {
+        throw new Error(missingV2);
+      }
+      return { data: [{ id: 'session-1', createdAt: '2026-01-01T00:00:00.000Z' }] };
+    });
+
+    const sessions = await client.fetchRecentSessions(5);
+    expect(sessions.map(session => session.id)).toEqual(['session-1']);
+    expect(calls[calls.length - 1]).toBe('/api/public/sessions?limit=5&page=1');
+  });
+
+  it('falls back to v1 sessions, then the v1 traces list, for fetchSessionTraces', async () => {
+    const client = makeClient();
+    const { calls } = stubPaths(client, (path) => {
+      if (path.startsWith('/api/public/v2/')) {
+        throw new Error(missingV2);
+      }
+      if (path.startsWith('/api/public/sessions/')) {
+        return { id: 'session-1', traces: [] };
+      }
+      return { data: [{ id: 'trace-1' }] };
+    });
+
+    const traces = await client.fetchSessionTraces('session-1');
+    expect(traces.map(trace => trace.id)).toEqual(['trace-1']);
+    expect(calls.some(path => path.startsWith('/api/public/traces?sessionId=session-1'))).toBe(true);
+  });
+
+  it('stops probing v2 after the first 404 on the same client', async () => {
+    const client = makeClient();
+    const { calls } = stubPaths(client, (path) => {
+      if (path.startsWith('/api/public/v2/')) {
+        throw new Error(missingV2);
+      }
+      return { data: [] };
+    });
+
+    await client.fetchRecentSessions(5);
+    await client.fetchRecentSessions(5);
+    expect(calls.filter(path => path.startsWith('/api/public/v2/'))).toHaveLength(1);
+  });
+
+  it('does not fall back on non-404 errors such as the Cloud 410', async () => {
+    const client = makeClient();
+    const { calls } = stubPaths(client, () => {
+      throw new Error('Langfuse API error 410: removed');
+    });
+
+    await expect(client.fetchRecentSessions(5)).rejects.toThrow('410');
+    expect(calls.every(path => path.startsWith('/api/public/v2/'))).toBe(true);
+  });
+
+  it('does not fall back once v2 has already worked on the client', async () => {
+    const client = makeClient();
+    let v2Calls = 0;
+    const { calls } = stubPaths(client, (path) => {
+      if (path.startsWith('/api/public/v2/')) {
+        v2Calls += 1;
+        if (v2Calls > 1) {
+          throw new Error(missingV2);
+        }
+        return { data: [row({ sessionId: 'session-1' })], meta: {} };
+      }
+      return { data: [] };
+    });
+
+    await client.fetchRecentSessions(5);
+    await expect(client.fetchRecentSessions(5)).rejects.toThrow('404');
+    expect(calls.some(path => path.startsWith('/api/public/sessions'))).toBe(false);
   });
 });
 
